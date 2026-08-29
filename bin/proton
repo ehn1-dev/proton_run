@@ -394,9 +394,9 @@ ${c_bold}ENVIRONMENT${c_reset}
 
 ${c_bold}EXAMPLES${c_reset}
     $PROG list
-    $PROG 'Battle.net Launcher.exe'
+    $PROG 'My Launcher.exe'
     $PROG -v GE-Proton run setup.exe
-    $PROG -v 8.0 -p ~/prefixes/wow 'Battle.net.exe'
+    $PROG -v 8.0 -p ~/prefixes/myapp app.exe
     $PROG --dry-run game.exe
 EOF
 }

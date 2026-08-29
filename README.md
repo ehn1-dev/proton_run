@@ -4,7 +4,7 @@ Launch Windows programs with any installed Proton version, straight from the
 command line:
 
 ```console
-$ proton 'Battle.net Launcher.exe'
+$ proton game.exe
 ```
 
 `proton` finds every Proton that Steam installed **and** every custom build
@@ -67,23 +67,23 @@ $ proton list
   4  Proton 8.0                 steam   8.0-5
 * = default — override with -v <name> or $PROTON_RUN_DEFAULT_VERSION
 
-# run the Battle.net launcher with the newest Proton, in the default prefix
-$ proton 'Battle.net Launcher.exe'
+# run a program with the newest Proton, in the default prefix
+$ proton 'My Launcher.exe'
 
 # run an installer with Proton-GE, matched by partial name
 $ proton -v GE-Proton run setup.exe
 
-# give World of Warcraft its own prefix and pin Proton 8.0
-$ proton -v 8.0 -p ~/prefixes/wow 'Battle.net.exe'
+# give one app its own prefix and pin Proton 8.0
+$ proton -v 8.0 -p ~/prefixes/myapp app.exe
 
-# pick by list index, pass an env var through to the game
+# pick by list index, pass an env var through to the program
 $ proton -v '#1' -e DXVK_HUD=fps game.exe
 
 # see what would run without running it
 $ proton --dry-run game.exe
 
 # something hung — kill the prefix
-$ proton kill -p ~/prefixes/wow
+$ proton kill -p ~/prefixes/myapp
 ```
 
 ## How it works
@@ -113,8 +113,8 @@ script.
 
 ## Caveats
 
-- Battle.net and other multi-process launchers keep helper processes alive after
-  the main window closes; use `proton kill` to clean up a prefix.
+- Multi-process launchers often keep helper processes alive after the main
+  window closes; use `proton kill` to clean up a prefix.
 - Running Proton outside the Steam client is well-trodden but not officially
   supported. If an app misbehaves, try a different Proton (`-v`), a fresh prefix
   (`-p`), or `--runtime none`.
