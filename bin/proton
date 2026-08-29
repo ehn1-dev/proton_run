@@ -1,0 +1,417 @@
+#!/usr/bin/env bash
+#
+# proton — run Windows programs with any installed Proton version.
+#
+# Discovers every Proton installed by Steam plus custom builds dropped into
+# a `compatibilitytools.d` directory (Proton-GE, etc.), then launches an .exe
+# through the one you pick, wrapping it in the matching Steam Linux Runtime
+# container when the Proton build asks for one.
+#
+# https://github.com/  (proton-run)
+
+set -euo pipefail
+
+if ((BASH_VERSINFO[0] < 4)); then
+	echo "proton: needs bash >= 4" >&2
+	exit 1
+fi
+
+PROG=proton
+VERSION=0.1.0
+
+XDG_DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}
+
+# ---------------------------------------------------------------- output -----
+
+if [[ -t 2 && -z ${NO_COLOR:-} ]]; then
+	c_reset=$'\e[0m'; c_dim=$'\e[2m'; c_bold=$'\e[1m'
+	c_red=$'\e[31m'; c_green=$'\e[32m'; c_yellow=$'\e[33m'; c_cyan=$'\e[36m'
+else
+	c_reset='' c_dim='' c_bold='' c_red='' c_green='' c_yellow='' c_cyan=''
+fi
+
+die()  { printf '%s%s:%s %s\n' "$c_red"    "$PROG" "$c_reset" "$*" >&2; exit 1; }
+warn() { printf '%s%s:%s %s\n' "$c_yellow" "$PROG" "$c_reset" "$*" >&2; }
+note() { printf '%s\n' "$*" >&2; }
+
+# --------------------------------------------------------------- discovery ---
+
+# Every Steam root we can find, deduplicated, one per line.
+steam_roots() {
+	local -a candidates=(
+		"$HOME/.steam/steam"
+		"$HOME/.steam/root"
+		"$HOME/.local/share/Steam"
+		"$HOME/.steam"
+		"$HOME/.var/app/com.valvesoftware.Steam/data/Steam"
+		"$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam"
+		"$HOME/snap/steam/common/.local/share/Steam"
+		"$HOME/snap/steam/common/.steam/steam"
+		"$HOME/snap/steam/common/.steam/root"
+		"${STEAM_ROOT:-}"
+		"${STEAM_BASE_FOLDER:-}"
+	)
+	local -a seen=()
+	local r
+	for r in "${candidates[@]}"; do
+		[[ -n $r && -d $r ]] || continue
+		r=$(readlink -f "$r")
+		[[ " ${seen[*]-} " == *" $r "* ]] && continue
+		seen+=("$r")
+		printf '%s\n' "$r"
+	done
+}
+
+# Extra Steam library folders declared in libraryfolders.vdf.
+library_folders() {
+	local root vdf
+	while IFS= read -r root; do
+		for vdf in "$root/steamapps/libraryfolders.vdf" "$root/config/libraryfolders.vdf"; do
+			[[ -f $vdf ]] || continue
+			{ grep -oE '"path"[[:space:]]+"[^"]+"' "$vdf" \
+				| sed -E 's/.*"path"[[:space:]]+"([^"]+)".*/\1/'; } || true
+		done
+	done < <(steam_roots)
+}
+
+# Every directory that might contain Proton builds, deduplicated.
+search_dirs() {
+	local root lib
+	while IFS= read -r root; do
+		printf '%s\n' "$root/steamapps/common"
+		printf '%s\n' "$root/compatibilitytools.d"
+	done < <(steam_roots)
+	while IFS= read -r lib; do
+		[[ -n $lib ]] && printf '%s\n' "$lib/steamapps/common"
+	done < <(library_folders)
+	if [[ -n ${PROTON_RUN_EXTRA_DIRS:-} ]]; then
+		tr ':' '\n' <<<"$PROTON_RUN_EXTRA_DIRS"
+	fi
+}
+
+# Steam install path handed to Proton as STEAM_COMPAT_CLIENT_INSTALL_PATH.
+steam_client_path() {
+	local root
+	while IFS= read -r root; do
+		[[ -d $root/steamapps || -d $root/config ]] && { printf '%s\n' "$root"; return; }
+	done < <(steam_roots)
+	steam_roots | head -n1
+}
+
+default_prefix() {
+	printf '%s\n' "${PROTON_RUN_PREFIX:-$XDG_DATA_HOME/$PROG/prefixes/default}"
+}
+
+# Populated by discover(): parallel arrays, newest build first.
+declare -a P_NAME=() P_PATH=() P_SRC=() P_VER=()
+DISCOVERED=0
+
+discover() {
+	((DISCOVERED)) && return 0
+	DISCOVERED=1
+
+	local nullglob_was
+	nullglob_was=$(shopt -p nullglob || true)
+	shopt -s nullglob
+
+	local -a rows=()
+	local sub src d name ver epoch human
+	while IFS= read -r sub; do
+		[[ -n $sub && -d $sub ]] || continue
+		case $sub in
+			*/compatibilitytools.d) src=custom ;;
+			*)                      src=steam ;;
+		esac
+		for d in "$sub"/*/; do
+			d=${d%/}
+			[[ -x $d/proton ]] || continue
+			name=$(basename "$d")
+			ver='' epoch=0
+			if [[ -f $d/version ]]; then
+				ver=$(tr -d '\n' <"$d/version")
+				epoch=${ver%% *}
+				[[ $epoch =~ ^[0-9]+$ ]] || epoch=0
+			fi
+			((epoch == 0)) && epoch=$(stat -c %Y "$d/proton" 2>/dev/null || echo 0)
+			human=${ver#* }
+			[[ -z $human || $human == "$ver" ]] && human=$name
+			rows+=("$epoch"$'\t'"$name"$'\t'"$d"$'\t'"$src"$'\t'"$human")
+		done
+	done < <(search_dirs | awk 'NF && !seen[$0]++')
+
+	eval "$nullglob_was"
+	((${#rows[@]})) || return 0
+
+	while IFS=$'\t' read -r epoch name d src human; do
+		P_NAME+=("$name"); P_PATH+=("$d"); P_SRC+=("$src"); P_VER+=("$human")
+	done < <(printf '%s\n' "${rows[@]}" | sort -t$'\t' -k1,1nr -k2,2)
+
+	return 0
+}
+
+# Resolve a selector ('' | name | partial | #N) to a Proton directory.
+resolve_version() {
+	local want=${1:-}
+	discover
+	((${#P_PATH[@]})) || die "no Proton versions found — install one via Steam or drop a build in ~/.steam/root/compatibilitytools.d"
+
+	if [[ -z $want ]]; then
+		printf '%s\n' "${P_PATH[0]}"
+		return
+	fi
+	if [[ $want == '#'* ]]; then
+		local n=${want#\#}
+		[[ $n =~ ^[0-9]+$ ]] && ((n >= 1 && n <= ${#P_PATH[@]})) \
+			|| die "no version at index $want (see '$PROG list')"
+		printf '%s\n' "${P_PATH[n - 1]}"
+		return
+	fi
+	local i
+	for i in "${!P_NAME[@]}"; do
+		[[ ${P_NAME[i]} == "$want" ]] && { printf '%s\n' "${P_PATH[i]}"; return; }
+	done
+	local lw=${want,,}
+	for i in "${!P_NAME[@]}"; do
+		if [[ ${P_NAME[i],,} == *"$lw"* || ${P_VER[i],,} == *"$lw"* ]]; then
+			printf '%s\n' "${P_PATH[i]}"
+			return
+		fi
+	done
+	die "no installed Proton matches '$want' (see '$PROG list')"
+}
+
+# Echo the Steam Linux Runtime entry point a Proton build requires, if any.
+runtime_entry_point() {
+	local pdir=$1 mf=$1/toolmanifest.vdf appid want='' d n
+	local -a prefer
+
+	if [[ -f $mf ]]; then
+		appid=$(grep -oE '"require_tool_appid"[[:space:]]+"[0-9]+"' "$mf" \
+			| grep -oE '[0-9]+' | tail -n1 || true)
+	fi
+	[[ -n ${appid:-} ]] || return 0   # this Proton doesn't ask for a runtime container
+
+	case $appid in
+		1070560) want=SteamLinuxRuntime ;;          # scout (legacy)
+		1391110) want=SteamLinuxRuntime_soldier ;;
+		1628350) want=SteamLinuxRuntime_sniper ;;
+		4183110) want=SteamLinuxRuntime_4 ;;
+	esac
+
+	# the exact runtime first, then the newest one that happens to be installed
+	prefer=("$want" SteamLinuxRuntime_4 SteamLinuxRuntime_sniper SteamLinuxRuntime_soldier)
+	for n in "${prefer[@]}"; do
+		[[ -n $n ]] || continue
+		while IFS= read -r d; do
+			[[ -x $d/$n/_v2-entry-point ]] && { printf '%s\n' "$d/$n/_v2-entry-point"; return 0; }
+		done < <(search_dirs | awk 'NF && !seen[$0]++')
+	done
+
+	warn "$(basename "$pdir") wants a Steam Linux Runtime (${want:-appid $appid}) that isn't installed — running without the container"
+	return 0
+}
+
+# ---------------------------------------------------------------- commands ---
+
+cmd_list() {
+	discover
+	((${#P_PATH[@]})) || die "no Proton versions found."
+	local def i
+	def=$(resolve_version "${PROTON_RUN_DEFAULT_VERSION:-}" 2>/dev/null || true)
+	printf '%s%3s  %-26s %-7s %s%s\n' "$c_dim" '#' 'NAME' 'SOURCE' 'VERSION' "$c_reset"
+	for i in "${!P_NAME[@]}"; do
+		local mark=' '
+		[[ ${P_PATH[i]} == "$def" ]] && mark='*'
+		printf '%s%3d  %s%-26s%s %-7s %s\n' \
+			"$mark" $((i + 1)) "$c_bold" "${P_NAME[i]}" "$c_reset" "${P_SRC[i]}" "${P_VER[i]}"
+	done
+	printf '%s* = default — override with -v <name> or $PROTON_RUN_DEFAULT_VERSION%s\n' "$c_dim" "$c_reset"
+}
+
+cmd_info() {
+	discover
+	printf '%s%s%s %s\n\n' "$c_bold" "$PROG" "$c_reset" "$VERSION"
+	printf '%sSteam roots%s\n' "$c_bold" "$c_reset";  steam_roots | sed 's/^/  /'
+	printf '%sClient install path%s\n  %s\n' "$c_bold" "$c_reset" "$(steam_client_path)"
+	printf '%sDefault prefix%s\n  %s\n' "$c_bold" "$c_reset" "$(default_prefix)"
+	printf '%sSearch dirs%s\n' "$c_bold" "$c_reset"
+	search_dirs | awk 'NF && !s[$0]++' | sed 's/^/  /'
+	printf '%sProton versions found%s  %d\n' "$c_bold" "$c_reset" "${#P_PATH[@]}"
+}
+
+usage_run() {
+	cat >&2 <<EOF
+usage: $PROG run [options] <program.exe> [program args...]
+
+options:
+  -v, --version <name>   Proton to use: name, partial match, or #N from '$PROG list'
+                         (default: newest installed, or \$PROTON_RUN_DEFAULT_VERSION)
+  -p, --prefix <dir>     compat-data / prefix directory
+                         (default: \$PROTON_RUN_PREFIX, else ~/.local/share/$PROG/prefixes/default)
+  -e, --env KEY=VAL      extra environment variable, repeatable
+      --runtime <mode>   Steam Linux Runtime: auto (default) | none
+  -n, --dry-run          print the command instead of running it
+  -h, --help             this help
+EOF
+}
+
+cmd_run() {
+	local version=${PROTON_RUN_DEFAULT_VERSION:-}
+	local prefix='' runtime=auto dry=0
+	local -a extra_env=() rest=()
+
+	while (($#)); do
+		# once the program has been named, everything else is its own argv
+		if ((${#rest[@]})); then
+			rest+=("$1"); shift; continue
+		fi
+		case $1 in
+			run)           shift ;;   # tolerate a stray leading 'run' verb
+			-v|--version)  version=${2:?"-v needs a value"}; shift 2 ;;
+			--version=*)    version=${1#*=}; shift ;;
+			-p|--prefix)    prefix=${2:?"-p needs a value"}; shift 2 ;;
+			--prefix=*)     prefix=${1#*=}; shift ;;
+			-e|--env)       extra_env+=("${2:?"-e needs KEY=VAL"}"); shift 2 ;;
+			--env=*)        extra_env+=("${1#*=}"); shift ;;
+			--runtime)      runtime=${2:?"--runtime needs a value"}; shift 2 ;;
+			--runtime=*)    runtime=${1#*=}; shift ;;
+			--no-runtime)   runtime=none; shift ;;
+			-n|--dry-run)   dry=1; shift ;;
+			-h|--help)      usage_run; return 0 ;;
+			--)             shift; rest+=("$@"); break ;;
+			-*)             die "unknown option: $1 (see '$PROG help')" ;;
+			*)              rest+=("$1"); shift ;;
+		esac
+	done
+
+	((${#rest[@]})) || { usage_run; die "no program given"; }
+	case $runtime in auto|none) ;; *) die "--runtime must be 'auto' or 'none'" ;; esac
+
+	local exe=${rest[0]}
+	rest=("${rest[@]:1}")
+	[[ -f $exe ]] || die "file not found: $exe"
+	exe=$(readlink -f "$exe")
+
+	local pdir
+	pdir=$(resolve_version "$version") || exit 1
+
+	prefix=${prefix:-$(default_prefix)}
+	prefix=${prefix/#\~\//$HOME/}
+	prefix=$(readlink -m "$prefix")
+	((dry)) || mkdir -p "$prefix"
+
+	local steam
+	steam=$(steam_client_path)
+	[[ -n $steam ]] || die "could not locate a Steam install (set STEAM_COMPAT_CLIENT_INSTALL_PATH)"
+
+	local -a env=(
+		"STEAM_COMPAT_DATA_PATH=$prefix"
+		"STEAM_COMPAT_CLIENT_INSTALL_PATH=$steam"
+	)
+	[[ -n ${STEAM_COMPAT_MOUNTS:-} ]] && env+=("STEAM_COMPAT_MOUNTS=$STEAM_COMPAT_MOUNTS")
+	env+=(${extra_env[@]+"${extra_env[@]}"})
+
+	local -a launcher=()
+	if [[ $runtime == auto ]]; then
+		local rt
+		rt=$(runtime_entry_point "$pdir")
+		[[ -n $rt ]] && launcher=("$rt" --verb=run --)
+	fi
+
+	local -a cmd=(
+		env "${env[@]}"
+		${launcher[@]+"${launcher[@]}"}
+		"$pdir/proton" run "$exe"
+		${rest[@]+"${rest[@]}"}
+	)
+
+	if ((dry)); then
+		printf '%s# cwd: %s%s\n' "$c_dim" "$(dirname "$exe")" "$c_reset"
+		printf '%q' "${cmd[0]}"
+		printf ' %q' "${cmd[@]:1}"
+		printf '\n'
+		return 0
+	fi
+
+	note "${c_cyan}▶${c_reset} ${c_bold}$(basename "$pdir")${c_reset}  ${c_dim}${exe}${c_reset}"
+	cd "$(dirname "$exe")"
+	exec "${cmd[@]}"
+}
+
+cmd_kill() {
+	local version=${PROTON_RUN_DEFAULT_VERSION:-} prefix=${PROTON_RUN_PREFIX:-}
+	while (($#)); do
+		case $1 in
+			-v|--version) version=${2:?}; shift 2 ;;
+			-p|--prefix)  prefix=${2:?}; shift 2 ;;
+			-h|--help)    printf 'usage: %s kill [-v <name>] [-p <dir>]\n' "$PROG" >&2; return 0 ;;
+			*)            die "unknown argument: $1" ;;
+		esac
+	done
+	prefix=${prefix:-$(default_prefix)}
+	[[ -d $prefix ]] || die "prefix not found: $prefix"
+	prefix=$(readlink -f "$prefix")
+
+	local pdir bin
+	pdir=$(resolve_version "$version") || exit 1
+	for bin in "$pdir/files/bin/wineserver" "$pdir/dist/bin/wineserver"; do
+		if [[ -x $bin ]]; then
+			note "killing wine processes in $prefix"
+			exec env WINEPREFIX="$prefix/pfx" "$bin" -k
+		fi
+	done
+	die "wineserver not found under $pdir"
+}
+
+usage() {
+	cat <<EOF
+${c_bold}$PROG${c_reset} — run Windows programs with any installed Proton version
+
+${c_bold}USAGE${c_reset}
+    $PROG <program.exe> [args...]              run a program (shorthand for 'run')
+    $PROG run [options] <program.exe> [args]   run a program
+    $PROG list                                 list installed Proton versions
+    $PROG info                                 show detected paths and config
+    $PROG kill [options]                       kill wine processes in a prefix
+    $PROG help                                 show this help
+
+${c_bold}RUN OPTIONS${c_reset}
+    -v, --version <name>   Proton to use: name, partial match, or #N from 'list'
+                           (default: newest installed, or \$PROTON_RUN_DEFAULT_VERSION)
+    -p, --prefix <dir>     compat-data / prefix directory
+                           (default: \$PROTON_RUN_PREFIX, else
+                            ~/.local/share/$PROG/prefixes/default)
+    -e, --env KEY=VAL      extra environment variable (repeatable)
+        --runtime <mode>   Steam Linux Runtime: auto (default) | none
+    -n, --dry-run          print the command instead of running it
+    -h, --help             show this help
+
+${c_bold}ENVIRONMENT${c_reset}
+    PROTON_RUN_DEFAULT_VERSION   default version selector
+    PROTON_RUN_PREFIX            default prefix directory
+    PROTON_RUN_EXTRA_DIRS        extra ':'-separated dirs to scan for Proton
+    NO_COLOR                     disable colored output
+
+${c_bold}EXAMPLES${c_reset}
+    $PROG list
+    $PROG 'Battle.net Launcher.exe'
+    $PROG -v GE-Proton run setup.exe
+    $PROG -v 8.0 -p ~/prefixes/wow 'Battle.net.exe'
+    $PROG --dry-run game.exe
+EOF
+}
+
+main() {
+	local sub=${1:-}
+	case $sub in
+		''|-h|--help|help) usage ;;
+		--version)         printf '%s %s\n' "$PROG" "$VERSION" ;;
+		list|ls)           shift; cmd_list ;;
+		info)              shift; cmd_info ;;
+		kill)              shift; cmd_kill "$@" ;;
+		run)               shift; cmd_run "$@" ;;
+		*)                 cmd_run "$@" ;;
+	esac
+}
+
+main "$@"
